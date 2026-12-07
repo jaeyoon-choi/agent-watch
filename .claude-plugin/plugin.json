@@ -1,7 +1,7 @@
 {
   "name": "agent-watch",
-  "version": "0.4.1",
-  "description": "Redraws each row of Claude Code's agent list with a progress bar, the agent's model and effort, and a Haiku summary of what it is doing",
+  "version": "0.5.0",
+  "description": "Shows a progress bar, the model and effort, and a Haiku summary in each row of Claude Code's agent list, and a row above the prompt for each background command or monitor",
   "author": {
     "name": "Jaeyoon Choi"
   },
@@ -12,7 +12,8 @@
     "mod",
     "subagents",
     "agent-list",
-    "progress"
+    "progress",
+    "background-tasks"
   ],
   "types": "./types/index.d.ts"
 }

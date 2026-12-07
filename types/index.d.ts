@@ -21,8 +21,37 @@ export type AgentActivity = {
   tasks: Record<string, string>
 }
 
+// A background shell command (Bash run_in_background or ctrl+b) or a Monitor.
+export type BackgroundTask = {
+  id: string
+  kind: 'shell' | 'monitor'
+  // The call's description, else its command.
+  label: string
+  command: string
+  // The subagent whose call started it; null for the main conversation.
+  agentId: string | null
+  // A shell's output file; null for a monitor, whose lines arrive as events.
+  outputPath: string | null
+  startedAt: number
+  endedAt: number | null
+  status: string
+  // Bytes of the output file read so far.
+  seenBytes: number
+  // The latest output lines or monitor events, oldest first.
+  tail: string[]
+  events: number
+  summary: string | null
+  estimate: number | null
+  summarizedAt: number
+  // seenBytes + events when the summary was made: no new output, no new call.
+  summarizedMark: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
-    'agent-watch': { agents: Shaped<Record<string, AgentActivity>> }
+    'agent-watch': {
+      agents: Shaped<Record<string, AgentActivity>>
+      tasks: Shaped<Record<string, BackgroundTask>>
+    }
   }
 }

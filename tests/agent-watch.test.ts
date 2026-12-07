@@ -26,9 +26,13 @@ type Status = {
 
 // Stands in for the engine beneath the mod. `listed` and `reply` are read on
 // every call, so a test changes them as it goes.
-function engine(on: On, world: { listed: Agent[]; reply: string; agentId: string }) {
+function engine(
+  on: On,
+  world: { listed: Agent[]; reply: string; agentId: string; files?: Record<string, string> },
+) {
   const writes: { path: string; text: string }[] = []
   const asked: string[] = []
+  const prompts: string[] = []
   let taskIds = 0
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'S1' }))
@@ -43,19 +47,46 @@ function engine(on: On, world: { listed: Agent[]; reply: string; agentId: string
     return { value: undefined }
   })
   on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: world.agentId }))
-  on('tool.call', (_, e) =>
-    e.tool === 'TaskCreate'
-      ? ({ result: { task: { id: String(++taskIds), subject: e.subject } } } as never)
-      : ({ result: {} }))
+  on('tool.call', (_, e) => {
+    if (e.tool === 'TaskCreate') {
+      return { result: { task: { id: String(++taskIds), subject: e.subject } } } as never
+    }
+    if (e.tool === 'Bash' && e.run_in_background) {
+      const id = `b${++taskIds}`
+      return {
+        result: {
+          stdout: '', stderr: '', interrupted: false,
+          backgroundTaskId: id, backgroundOutputPath: `/out/${id}.output`,
+        },
+      } as never
+    }
+    if (e.tool === 'Monitor') {
+      return { result: { taskId: `m${++taskIds}`, timeoutMs: 300_000 } } as never
+    }
+    return { result: {} }
+  })
+  on('fs.stat', (_, e) => {
+    const text = world.files?.[e.path]
+    if (text === undefined) throw new Error(`no such file: ${e.path}`)
+    return { value: { kind: 'file', size: new TextEncoder().encode(text).length, mtimeMs: 0, isLink: false } }
+  })
+  on('fs.read', (_, e) => {
+    const bytes = new TextEncoder().encode(world.files?.[e.path] ?? '')
+    const from = e.offset ?? 0
+    return { value: new TextDecoder().decode(bytes.slice(from, from + (e.length ?? bytes.length))) } as never
+  })
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('ui.render', { component: 'AbovePrompt' }, () => h('engine', null) as never)
   // Only the fields the mod reads; the engine's AgentInfo has more.
   on('agent.list', () => ({ value: world.listed as never }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('model.complete', (_, e) => {
     asked.push(e.model)
+    prompts.push(e.prompt)
     return { value: { isAnswered: true as const, text: world.reply, usage: USAGE } }
   })
   const status = (): Status => JSON.parse(writes[writes.length - 1]?.text ?? '{"agents":[]}')
-  return { writes, asked, status }
+  return { writes, asked, prompts, status }
 }
 
 test('a running agent is written with its Haiku phrase and estimate', async ($, on) => {
@@ -218,6 +249,22 @@ test('the agent row shows the robot, the bar, the phrase and the tool count', as
   expect(plain(bodies[4] ?? '')).toContain('find fields  Haiku 5.5  statusline')
 })
 
+test('a sentence before the reply form is dropped', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const world = {
+    agentId: 'a1', listed: [] as Agent[],
+    reply: '11 of 15 steps done, so about 73%. 73|모듈 15개 중 11개 컴파일',
+    files: { '/out/b1.output': 'step 11/15: compiling module_11.c\n' } as Record<string, string>,
+  }
+  engine(on, world)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: './build.sh', description: 'build', run_in_background: true })
+  await clock.advance(5_000)
+  const row = bandRows(await $.ui.render(band(100)))[0]
+  expect(row).toContain('~73%  build  모듈 15개 중 11개 컴파일  5s')
+  expect(row).not.toContain('about')
+})
+
 test('a fraction reply gives the estimate too', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   const world = {
@@ -234,4 +281,132 @@ test('a fraction reply gives the estimate too', async ($, on) => {
   const [a] = eng.status().agents
   expect(a?.progress).toEqual({ pct: 71, label: '~71%' })
   expect(a?.summary).toBe('done. sleep 명령 5개 실행')
+})
+
+// The rows of the band, one string each, from the tree the mod drew.
+function bandRows(tree: unknown): string[] {
+  const textOf = (n: unknown): string => {
+    if (n == null || typeof n === 'boolean') return ''
+    if (typeof n === 'string' || typeof n === 'number') return String(n)
+    if (Array.isArray(n)) return n.map(textOf).join('')
+    const el = n as { children?: unknown; props?: { children?: unknown } }
+    return textOf(el.children ?? el.props?.children ?? [])
+  }
+  const box = tree as { children?: unknown[]; props?: { children?: unknown[] } }
+  return (box.children ?? box.props?.children ?? []).map(textOf)
+}
+
+function band(columns: number) {
+  return {
+    surface: 'terminal' as const, component: 'AbovePrompt' as const, requestId: 'band',
+    props: {
+      hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 10, bodyColumns: columns,
+      scroll: { offset: 0, bodyRows: 9 }, view: {},
+    } as never,
+  }
+}
+
+const note = (id: string, inner: string): string =>
+  `<task-notification>\n<task-id>${id}</task-id>\n${inner}\n</task-notification>`
+
+test('a background shell shows its Haiku phrase above the prompt until it ends', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const world = {
+    agentId: 'a1', reply: '70|테스트 10개 중 7개 통과', listed: [] as Agent[],
+    files: {} as Record<string, string>,
+  }
+  const eng = engine(on, world)
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'npm test', description: 'run the tests', run_in_background: true })
+  world.files['/out/b1.output'] = 'start\n\x1b[32mPASS\x1b[0m a.test.ts\r\nrunning 7/10\rrunning 8/10\n'
+  await clock.advance(5_000)
+  expect(eng.asked).toEqual(['haiku'])
+  // Haiku reads the output without colors, and a line rewritten with \r as
+  // its last state.
+  expect(eng.prompts[0]).toContain('PASS a.test.ts\nrunning 8/10')
+  expect(eng.prompts[0]).not.toContain('\x1b')
+  expect(eng.prompts[0]).not.toContain('running 7/10')
+
+  await clock.advance(5_000)
+  const rows = bandRows(await $.ui.render(band(100)))
+  expect(rows.length).toBe(1)
+  expect(rows[0]).toContain('🐚')
+  expect(rows[0]).toContain('~70%  run the tests  테스트 10개 중 7개 통과  10s')
+
+  // No new output: no new Haiku call.
+  await clock.advance(30_000)
+  expect(eng.asked.length).toBe(1)
+
+  await $.prompt.submit({
+    text: note('b1', '<status>completed</status>\n<summary>Background command "npm test" completed</summary>'),
+    wait: false, origin: { kind: 'task-notification' },
+  })
+  world.files['/out/b1.output'] += 'all 10 tests passed\n\n[exited with code 0]\n'
+  await clock.advance(5_000)
+  const done = bandRows(await $.ui.render(band(100)))
+  expect(done[0]).toContain('100%  run the tests  all 10 tests passed  40s ✓')
+  expect(done[0]).toContain('████████ 100%')
+
+  await clock.advance(65_000)
+  expect(bandRows(await $.ui.render(band(100)))).toEqual([])
+})
+
+test('a monitor counts its events and ends when it times out', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const world = { agentId: 'a1', reply: '?|로그에서 오류 줄 대기 중', listed: [] as Agent[] }
+  const eng = engine(on, world)
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Monitor', description: 'watch the build log', command: 'tail -f build.log', timeout_ms: 300_000 })
+  for (const line of ['compiling a.c', 'compiling b.c']) {
+    await $.prompt.submit({
+      text: note('m1', `<summary>Monitor event: "watch the build log"</summary>\n<event>${line}</event>`),
+      wait: false, origin: { kind: 'task-notification' },
+    })
+  }
+  await clock.advance(10_000)
+  expect(eng.asked).toEqual(['haiku'])
+  const rows = bandRows(await $.ui.render(band(100)))
+  expect(rows[0]).toContain('👀')
+  expect(rows[0]).toContain('watch the build log  로그에서 오류 줄 대기 중  10s · 2 events')
+
+  await $.prompt.submit({
+    text: note('m1', '<event>[Monitor timed out — re-arm if needed.]</event>'),
+    wait: false, origin: { kind: 'task-notification' },
+  })
+  expect(bandRows(await $.ui.render(band(100)))[0]).toContain('watch the build log  compiling b.c  10s · 2 events ✓')
+})
+
+test('a stopped task ends as killed, and a narrow band drops the phrase first', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const world = {
+    agentId: 'a1', reply: '?|개발 서버가 요청을 받는 중', listed: [] as Agent[],
+    files: { '/out/b1.output': 'listening on :3000\nGET / 200\n' } as Record<string, string>,
+  }
+  engine(on, world)
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'npm run dev', description: 'dev server', run_in_background: true })
+  await clock.advance(10_000)
+  expect(bandRows(await $.ui.render(band(100)))[0]).toContain('dev server  개발 서버가 요청을 받는 중  10s')
+  expect(bandRows(await $.ui.render(band(36)))[0]).toContain('dev server  10s')
+
+  await $.tool.call({ tool: 'TaskStop', task_id: 'b1' })
+  expect(bandRows(await $.ui.render(band(100)))[0]).toContain('10s ✗ killed')
+})
+
+test('the terminal accepts the band tree', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const world = {
+    agentId: 'a1', reply: '30|모듈 15개 중 4개 컴파일', listed: [] as Agent[],
+    files: { '/out/b1.output': 'step 4/15: compiling module_4.c\n' } as Record<string, string>,
+  }
+  engine(on, world)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: './fake-build.sh', run_in_background: true })
+  await clock.advance(5_000)
+  const ui = await $.ui.mount({ ...band(120), plugin: 'agent-watch' } as never)
+  const tree = await ui.drawn()
+  expect(JSON.stringify(tree)).toContain('모듈 15개 중 4개 컴파일')
 })
