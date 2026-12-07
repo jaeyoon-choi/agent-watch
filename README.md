@@ -30,21 +30,27 @@ agent가 자기 작업 목록(TaskCreate와 TaskUpdate, 또는 TodoWrite)을 쓰
 
 ## 설치
 
-터미널 세션의 입력창에 다음을 입력한다.
+터미널 세션의 입력창에서 마켓플레이스를 추가하고 플러그인을 설치한다. `jaeyoon-choi/claude-plugins` 저장소는 이 mod와 statusline, maintain-remote-control 플러그인을 함께 싣는 마켓플레이스이고, 마켓플레이스 이름은 `jaeyoon-choi`다.
 
 ```
-/plugin install agent-watch --marketplace jaeyoon-choi/agent-watch
+/plugin marketplace add jaeyoon-choi/claude-plugins
+/plugin install agent-watch@jaeyoon-choi
 ```
 
-marketplace를 추가할지 물으면 `y`로 답하고 설치 범위(scope)를 고른다. user 범위를 고르면 그 뒤에 시작하는 모든 세션에서 mod가 로드된다.
+설치 범위(scope)를 물으면 user를 고른다. user 범위로 설치하면 그 뒤에 시작하는 모든 세션에서 mod가 로드된다.
 
 셸에서는 다음 명령으로 설치한다.
 
 ```
-claude plugin install agent-watch --marketplace jaeyoon-choi/agent-watch
+claude plugin marketplace add jaeyoon-choi/claude-plugins
+claude plugin install agent-watch@jaeyoon-choi
 ```
 
-`/plugin`이 동작하지 않는 데스크톱 앱에서는 입력창 옆의 +를 누르고 Plugins를 연 뒤, Add marketplace에 `jaeyoon-choi/agent-watch`를 넣고 Add plugin을 누른다.
+`/plugin`이 동작하지 않는 데스크톱 앱에서는 입력창 옆의 +를 누르고 Plugins를 연 뒤, Add marketplace에 `jaeyoon-choi/claude-plugins`를 넣고 agent-watch를 골라 Add plugin을 누른다.
+
+새 버전은 `/plugin marketplace update jaeyoon-choi` 다음에 `/plugin update agent-watch@jaeyoon-choi`로 받는다.
+
+이전에 `jaeyoon-choi/agent-watch` 마켓플레이스에서 설치했다면 그 설치를 그대로 써도 된다. 두 마켓플레이스에서 모두 설치하면 mod가 두 번 로드되므로 하나만 남긴다.
 
 ## 상태 줄 대체 방식
 

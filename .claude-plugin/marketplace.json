@@ -1,5 +1,16 @@
 {
   "name": "agent-watch",
-  "owner": { "name": "jaeyoon-choi" },
-  "plugins": [{ "name": "agent-watch", "source": "./" }]
+  "owner": {
+    "name": "Jaeyoon Choi"
+  },
+  "metadata": {
+    "description": "Marketplace for the agent-watch plugin. The shared jaeyoon-choi/claude-plugins marketplace lists it too."
+  },
+  "plugins": [
+    {
+      "name": "agent-watch",
+      "source": "./",
+      "description": "Redraws each row of Claude Code's agent list with a progress bar, the agent's model and effort, and a Haiku summary of what it is doing"
+    }
+  ]
 }
