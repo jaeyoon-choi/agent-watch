@@ -33,6 +33,8 @@ export type BackgroundTask = {
   // A shell's output file; null for a monitor, whose lines arrive as events.
   outputPath: string | null
   startedAt: number
+  // A monitor's time limit, 0 for none. Absent on a shell.
+  timeoutMs?: number
   endedAt: number | null
   status: string
   // Bytes of the output file read so far.

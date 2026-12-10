@@ -60,6 +60,10 @@ const TAIL_LINES = 40
 // Each look at a shell's output reads at most this much from its end.
 const TAIL_BYTES = 16_384
 const MAX_TASK_ROWS = 5
+// The longest time limit Claude Code gives a monitor.
+const MONITOR_CAP_MS = 30 * 60_000
+// How long past its limit a monitor's own timeout notice may still come.
+const MONITOR_GRACE_MS = 10_000
 
 function str(e: unknown, key: string): string | undefined {
   const v = (e as Record<string, unknown>)[key]
@@ -317,12 +321,13 @@ async function recordBackground($: EngineInterface, e: unknown, ran: unknown): P
   const label = oneLine(str(e, 'description') ?? command, 200)
   const outputPath = typeof r.backgroundOutputPath === 'string' ? r.backgroundOutputPath : null
   const agentId = str(e, 'agentId') ?? null
+  const limit = typeof r.timeoutMs === 'number' ? { timeoutMs: r.timeoutMs } : {}
   const now = await $.clock.now()
   const task: BackgroundTask = {
     id, kind: tool === 'Monitor' ? 'monitor' : 'shell', label, command: oneLine(command, 1000),
     agentId, outputPath, startedAt: now, endedAt: null, status: 'running',
     seenBytes: 0, tail: [], events: 0, summary: null, estimate: null,
-    summarizedAt: 0, summarizedMark: 0,
+    summarizedAt: 0, summarizedMark: 0, ...limit,
   }
   await update($, tasks, old => old[id] ? old : { ...old, [id]: task })
 }
@@ -341,9 +346,11 @@ function tagOf(block: string, name: string): string | undefined {
   return m?.[1]?.trim()
 }
 
-// A task's end, and each line a monitor reports, reach the session as a
-// <task-notification> block naming the task id.
-async function readNotifications($: EngineInterface, text: string): Promise<void> {
+// A task's end, and each line a monitor reports, reach the conversation that
+// started it as a <task-notification> block naming the task id. A killed agent
+// takes its tasks with it, and they send no notice of their own.
+// The queue's copy of a notice can come twice, so it counts no events.
+async function readNotifications($: EngineInterface, text: string, isQueued: boolean): Promise<void> {
   const blocks = [...text.matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)]
     .map(m => m[1] ?? '')
   if (blocks.length === 0) return
@@ -351,35 +358,43 @@ async function readNotifications($: EngineInterface, text: string): Promise<void
   await update($, tasks, old => {
     let out = old
     for (const block of blocks) {
-      const id = tagOf(block, 'task-id')
-      const t = id ? out[id] : undefined
-      if (!id || !t) continue
+      const ids = [...block.matchAll(/<task-id>([^<]*)<\/task-id>/g)].map(m => m[1] ?? '')
       const status = tagOf(block, 'status')
       const event = tagOf(block, 'event')
       // A monitor's timeout comes as an event, but it is no line of its output.
       const timedOut = event !== undefined && event.startsWith('[Monitor timed out')
-      let next = t
-      if (event !== undefined && !timedOut) {
-        next = { ...next, tail: [...next.tail, oneLine(event, 300)].slice(-TAIL_LINES), events: next.events + 1 }
+      for (const t of Object.values(out)) {
+        let next = t
+        if (ids.includes(t.id)) {
+          if (event !== undefined && !timedOut && !isQueued) {
+            next = { ...next, tail: [...next.tail, oneLine(event, 300)].slice(-TAIL_LINES), events: next.events + 1 }
+          }
+          if ((status || timedOut) && next.endedAt === null) {
+            next = { ...next, status: status || 'completed', endedAt: now }
+          }
+        } else if (status === 'killed' && t.endedAt === null && t.agentId !== null && ids.includes(t.agentId)) {
+          next = { ...next, status, endedAt: now }
+        }
+        if (next !== t) out = { ...out, [t.id]: next }
       }
-      if ((status || timedOut) && next.endedAt === null) {
-        next = { ...next, status: status || 'completed', endedAt: now }
-      }
-      out = { ...out, [id]: next }
     }
     return out
   })
 }
 
-// The last lines of a chunk of terminal output: colors dropped, a line a
-// progress bar rewrote with \r kept as its last state, and the exit line
-// Claude Code appends to the file left out.
+// The line Claude Code appends to a shell's output file when the shell ends.
+// It is the only sign of the end when the shell is stopped from the task list
+// or together with its agent: no notice comes then.
+const END_LINE = /\n\[(?:exited with code (-?\d+)|killed)\]\n$/
+
+// The last lines of a chunk of terminal output: colors dropped, and a line a
+// progress bar rewrote with \r kept as its last state.
 function lastLines(chunk: string, isCut: boolean): string[] {
   const lines = chunk.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split('\n')
   if (isCut) lines.shift()
   return lines
     .map(l => (l.split('\r').filter(p => p.trim() !== '').pop() ?? '').trimEnd())
-    .filter(l => l.trim() !== '' && !/^\[exited with code -?\d+\]$/.test(l))
+    .filter(l => l.trim() !== '')
     .slice(-TAIL_LINES)
     .map(l => oneLine(l, 300))
 }
@@ -401,17 +416,26 @@ async function tickTasks($: EngineInterface, now: number): Promise<void> {
   })
 
   for (const t of Object.values(cur)) {
+    if (t.kind === 'monitor' && t.endedAt === null) {
+      // 0 is a monitor without a limit.
+      const limit = t.timeoutMs ?? MONITOR_CAP_MS
+      if (limit > 0 && now - t.startedAt > limit + MONITOR_GRACE_MS) await endTask($, t.id, 'completed')
+    }
     if (t.outputPath === null) continue
     try {
       const st = await $.fs.stat(t.outputPath)
-      if (st.kind !== 'file' || st.size === t.seenBytes) continue
+      if (st.kind !== 'file' || (st.size === t.seenBytes && t.endedAt !== null)) continue
       const start = Math.max(0, st.size - TAIL_BYTES)
       const chunk = await $.fs.read(t.outputPath, { offset: start, length: st.size - start })
-      const tail = lastLines(chunk, start > 0)
-      await update($, tasks, old => {
-        const one = old[t.id]
-        return one ? { ...old, [t.id]: { ...one, seenBytes: st.size, tail } } : old
-      })
+      const end = END_LINE.exec(chunk)
+      if (st.size !== t.seenBytes) {
+        const tail = lastLines(end ? chunk.slice(0, end.index) : chunk, start > 0)
+        await update($, tasks, old => {
+          const one = old[t.id]
+          return one ? { ...old, [t.id]: { ...one, seenBytes: st.size, tail } } : old
+        })
+      }
+      if (end) await endTask($, t.id, end[1] === undefined ? 'killed' : end[1] === '0' ? 'completed' : 'failed')
     } catch {}
   }
 
@@ -451,7 +475,7 @@ function taskSpans(t: BackgroundTask, now: number, columns: number): Span[] {
   let barText = '█'.repeat(full)
   if (full < BAR_CELLS) barText += (parts[eighths % 8] ?? ' ') + ' '.repeat(BAR_CELLS - full - 1)
   const label = (isDone ? '100%' : t.estimate !== null ? `~${t.estimate}%` : '').padEnd(5)
-  const icon = t.kind === 'monitor' ? '👀' : '🐚'
+  const icon = t.kind === 'monitor' ? '👀' : '💻'
   const desc = clipCells(t.label, 40)
   const mark = isRunning ? '' : isDone ? ' ✓' : ` ✗ ${t.status}`
   const tail = `${elapsed((t.endedAt ?? now) - t.startedAt)}${t.kind === 'monitor' ? ` · ${t.events} events` : ''}${mark}`
@@ -669,6 +693,8 @@ export const register: Register = on => {
       .sort((x, y) => x.startedAt - y.startedAt)
     if (shown.length === 0) return next(e)
     const { Box, Text } = $.ui.resolve(e)
+    // The icons alone did not tell a person that these rows are background work.
+    const header = h(Text, { key: 'header', color: HEX[245], bold: true }, `백그라운드 작업 ${shown.length}개`)
     const rows = shown.slice(0, MAX_TASK_ROWS).map(t =>
       h(Text, { key: t.id, wrap: 'truncate-end' },
         ...taskSpans(t, now, e.props.bodyColumns).map(sp => h(Text, {
@@ -676,14 +702,19 @@ export const register: Register = on => {
           ...(sp.backgroundColor ? { backgroundColor: sp.backgroundColor } : {}),
         }, sp.text))))
     if (shown.length > MAX_TASK_ROWS) {
-      rows.push(h(Text, { key: 'more', dimColor: true }, `+${shown.length - MAX_TASK_ROWS} more background tasks`))
+      rows.push(h(Text, { key: 'more', dimColor: true }, `+${shown.length - MAX_TASK_ROWS}개 더`))
     }
-    return h(Box, { flexDirection: 'column' }, ...rows) as RenderElement
+    return h(Box, { flexDirection: 'column' }, header, ...rows) as RenderElement
   })
 
-  on('prompt.submit', async ($, e, next) => {
-    if (e.origin?.kind === 'task-notification') try {
-      await readNotifications($, e.text)
+  // prompt.submit is raised for the main conversation alone, so a subagent's
+  // notices are read from the rows. One for an agent that has already
+  // answered may never leave the queue.
+  on('session.append', async ($, e, next) => {
+    const isQueued = e.door === 'queue'
+    if (isQueued || e.origin.kind === 'task-notification') try {
+      const text = e.message.content.map(b => b.type === 'text' ? b.text : '').join('\n')
+      await readNotifications($, text, isQueued)
     } catch {}
     return next(e)
   })

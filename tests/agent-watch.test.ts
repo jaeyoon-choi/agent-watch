@@ -75,7 +75,6 @@ function engine(
     const from = e.offset ?? 0
     return { value: new TextDecoder().decode(bytes.slice(from, from + (e.length ?? bytes.length))) } as never
   })
-  on('prompt.submit', (_, e) => ({ text: e.text }))
   on('ui.render', { component: 'AbovePrompt' }, () => h('engine', null) as never)
   // Only the fields the mod reads; the engine's AgentInfo has more.
   on('agent.list', () => ({ value: world.listed as never }))
@@ -283,8 +282,8 @@ test('a fraction reply gives the estimate too', async ($, on) => {
   expect(a?.summary).toBe('done. sleep 명령 5개 실행')
 })
 
-// The rows of the band, one string each, from the tree the mod drew.
-function bandRows(tree: unknown): string[] {
+// The lines of the band, one string each, from the tree the mod drew.
+function bandLines(tree: unknown): string[] {
   const textOf = (n: unknown): string => {
     if (n == null || typeof n === 'boolean') return ''
     if (typeof n === 'string' || typeof n === 'number') return String(n)
@@ -295,6 +294,9 @@ function bandRows(tree: unknown): string[] {
   const box = tree as { children?: unknown[]; props?: { children?: unknown[] } }
   return (box.children ?? box.props?.children ?? []).map(textOf)
 }
+
+// The task rows, under the header line.
+const bandRows = (tree: unknown): string[] => bandLines(tree).slice(1)
 
 function band(columns: number) {
   return {
@@ -308,6 +310,23 @@ function band(columns: number) {
 
 const note = (id: string, inner: string): string =>
   `<task-notification>\n<task-id>${id}</task-id>\n${inner}\n</task-notification>`
+
+// A notice as the engine stores it: first the queue's record of it, then the
+// row of the conversation that started the task, a subagent's under its id.
+let rowIds = 0
+function notice(text: string, agentId?: string) {
+  const row = (door: 'queue' | 'prompt' | 'delivery') => ({
+    door, uuid: `row${++rowIds}`,
+    origin: { kind: door === 'queue' ? 'engine' : 'task-notification' },
+    message: {
+      type: door === 'delivery' ? 'attachment' : 'user', role: 'user',
+      ...(door === 'delivery' ? { name: 'queued_command' } : {}),
+      content: [{ type: 'text', text: door === 'delivery' ? `<system-reminder>\n${text}\n</system-reminder>` : text }],
+    },
+    ...(door !== 'queue' && agentId ? { agentId } : {}),
+  }) as never
+  return [row('queue'), row(agentId ? 'delivery' : 'prompt')]
+}
 
 test('a background shell shows its Haiku phrase above the prompt until it ends', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
@@ -329,19 +348,20 @@ test('a background shell shows its Haiku phrase above the prompt until it ends',
   expect(eng.prompts[0]).not.toContain('running 7/10')
 
   await clock.advance(5_000)
-  const rows = bandRows(await $.ui.render(band(100)))
+  const tree = await $.ui.render(band(100))
+  expect(bandLines(tree)[0]).toBe('백그라운드 작업 1개')
+  const rows = bandRows(tree)
   expect(rows.length).toBe(1)
-  expect(rows[0]).toContain('🐚')
+  expect(rows[0]).toContain('💻')
   expect(rows[0]).toContain('~70%  run the tests  테스트 10개 중 7개 통과  10s')
 
   // No new output: no new Haiku call.
   await clock.advance(30_000)
   expect(eng.asked.length).toBe(1)
 
-  await $.prompt.submit({
-    text: note('b1', '<status>completed</status>\n<summary>Background command "npm test" completed</summary>'),
-    wait: false, origin: { kind: 'task-notification' },
-  })
+  for (const row of notice(note('b1', '<status>completed</status>\n<summary>Background command "npm test" completed</summary>'))) {
+    await $.session.append(row)
+  }
   world.files['/out/b1.output'] += 'all 10 tests passed\n\n[exited with code 0]\n'
   await clock.advance(5_000)
   const done = bandRows(await $.ui.render(band(100)))
@@ -360,10 +380,9 @@ test('a monitor counts its events and ends when it times out', async ($, on) => 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'Monitor', description: 'watch the build log', command: 'tail -f build.log', timeout_ms: 300_000 })
   for (const line of ['compiling a.c', 'compiling b.c']) {
-    await $.prompt.submit({
-      text: note('m1', `<summary>Monitor event: "watch the build log"</summary>\n<event>${line}</event>`),
-      wait: false, origin: { kind: 'task-notification' },
-    })
+    for (const row of notice(note('m1', `<summary>Monitor event: "watch the build log"</summary>\n<event>${line}</event>`))) {
+      await $.session.append(row)
+    }
   }
   await clock.advance(10_000)
   expect(eng.asked).toEqual(['haiku'])
@@ -371,10 +390,9 @@ test('a monitor counts its events and ends when it times out', async ($, on) => 
   expect(rows[0]).toContain('👀')
   expect(rows[0]).toContain('watch the build log  로그에서 오류 줄 대기 중  10s · 2 events')
 
-  await $.prompt.submit({
-    text: note('m1', '<event>[Monitor timed out — re-arm if needed.]</event>'),
-    wait: false, origin: { kind: 'task-notification' },
-  })
+  for (const row of notice(note('m1', '<event>[Monitor timed out — re-arm if needed.]</event>'))) {
+    await $.session.append(row)
+  }
   expect(bandRows(await $.ui.render(band(100)))[0]).toContain('watch the build log  compiling b.c  10s · 2 events ✓')
 })
 
@@ -409,4 +427,96 @@ test('the terminal accepts the band tree', async ($, on) => {
   const ui = await $.ui.mount({ ...band(120), plugin: 'agent-watch' } as never)
   const tree = await ui.drawn()
   expect(JSON.stringify(tree)).toContain('모듈 15개 중 4개 컴파일')
+})
+
+test("a subagent's tasks end by the notices its own conversation gets", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const world = { agentId: 'a1', reply: '?|대기 중', listed: [] as Agent[], files: {} as Record<string, string> }
+  engine(on, world)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: './build.sh', description: 'build', run_in_background: true, agentId: 'a1' })
+  await $.tool.call({ tool: 'Monitor', description: 'watch', command: './watch.sh', timeout_ms: 300_000, agentId: 'a1' })
+  await clock.advance(5_000)
+  for (const text of [
+    note('m2', '<summary>Monitor event: "watch"</summary>\n<event>part 1/1</event>'),
+    note('b1', '<status>completed</status>'),
+    note('m2', '<status>completed</status>\n<summary>Monitor "watch" stream ended</summary>'),
+  ]) for (const row of notice(text, 'a1')) await $.session.append(row)
+  const rows = bandRows(await $.ui.render(band(100)))
+  expect(rows[0]).toContain('build  5s ✓')
+  expect(rows[1]).toContain('watch  part 1/1  5s · 1 events ✓')
+  await clock.advance(70_000)
+  expect(bandRows(await $.ui.render(band(100)))).toEqual([])
+})
+
+test('a shell ends by the last line of its output file when no notice comes', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const world = {
+    agentId: 'a1', reply: '?|대기 중', listed: [] as Agent[],
+    files: { '/out/b1.output': 'one\n', '/out/b2.output': 'two\n', '/out/b3.output': '[killed] job 7\n' } as Record<string, string>,
+  }
+  engine(on, world)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  for (const name of ['first', 'second', 'third']) {
+    await $.tool.call({ tool: 'Bash', command: name, description: name, run_in_background: true, agentId: 'a1' })
+  }
+  await clock.advance(5_000)
+  world.files['/out/b1.output'] += '\n[killed]\n'
+  world.files['/out/b2.output'] += '\n[exited with code 2]\n'
+  await clock.advance(5_000)
+  const rows = bandRows(await $.ui.render(band(100)))
+  expect(rows[0]).toContain('first  one  10s ✗ killed')
+  expect(rows[1]).toContain('second  two  10s ✗ failed')
+  expect(rows[2]).not.toContain('✗')
+  await clock.advance(70_000)
+  expect(bandRows(await $.ui.render(band(100))).length).toBe(1)
+})
+
+test("a monitor nobody reports on ends with its agent or at its time limit", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const world = { agentId: 'a1', reply: '?|대기 중', listed: [] as Agent[] }
+  engine(on, world)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Monitor', description: 'of the agent', command: 'x', timeout_ms: 300_000, agentId: 'a1' })
+  await $.tool.call({ tool: 'Monitor', description: 'of main', command: 'y', timeout_ms: 300_000 })
+  await clock.advance(5_000)
+  // An agent also reports "completed" while its own tasks still run.
+  for (const row of notice(note('a1', '<status>completed</status>'))) await $.session.append(row)
+  expect(bandRows(await $.ui.render(band(100)))[0]).not.toContain('✗')
+  for (const row of notice(note('a1', '<status>killed</status>'))) await $.session.append(row)
+  const rows = bandRows(await $.ui.render(band(100)))
+  expect(rows[0]).toContain('of the agent  5s · 0 events ✗ killed')
+  expect(rows[1]).not.toContain('✗')
+  await clock.advance(280_000)
+  expect(bandRows(await $.ui.render(band(100)))[0]).not.toContain('✓')
+  await clock.advance(30_000)
+  expect(bandRows(await $.ui.render(band(100)))[0]).toContain('of main')
+  expect(bandRows(await $.ui.render(band(100)))[0]).toContain('✓')
+  await clock.advance(70_000)
+  expect(bandRows(await $.ui.render(band(100)))).toEqual([])
+})
+
+test('one notice can end several tasks', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  engine(on, { agentId: 'a1', reply: '?|대기 중', listed: [] as Agent[] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'a', description: 'one', run_in_background: true })
+  await $.tool.call({ tool: 'Bash', command: 'b', description: 'two', run_in_background: true })
+  await clock.advance(5_000)
+  for (const row of notice(note('b1', '<task-id>b2</task-id>\n<status>stopped</status>'))) await $.session.append(row)
+  const rows = bandRows(await $.ui.render(band(100)))
+  expect(rows[0]).toContain('✗ stopped')
+  expect(rows[1]).toContain('✗ stopped')
+})
+
+test('a notice that stays in the queue still ends the task', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  engine(on, { agentId: 'a1', reply: '?|대기 중', listed: [] as Agent[] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Monitor', description: 'watch', command: 'x', timeout_ms: 300_000, agentId: 'a1' })
+  await clock.advance(5_000)
+  // The agent has answered and rests, so the engine delivers no row to it.
+  const [queued] = notice(note('m1', '<status>completed</status>\n<summary>Monitor "watch" stream ended</summary>'), 'a1')
+  await $.session.append(queued as never)
+  expect(bandRows(await $.ui.render(band(100)))[0]).toContain('watch  5s · 0 events ✓')
 })
